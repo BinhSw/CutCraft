@@ -188,7 +188,7 @@ fn png(img: &image::RgbaImage) -> Vec<u8> {
 fn image_shape(doc: &mut Document, img: &image::RgbaImage, area: Rect, layer: u32) -> Shape {
     let id = doc.alloc_id();
     let mut s = Shape::new_path(id, BezPath::new(), Style { fill: None, stroke: None, stroke_width: 0.0, cut: CutStyle::NoCut, no_print: false });
-    s.kind = ShapeKind::Image(ImageData { png: Arc::new(png(img)), px_w: img.width(), px_h: img.height(), width_mm: area.width(), height_mm: area.height(), original: None });
+    s.kind = ShapeKind::Image(ImageData { png: Arc::new(png(img)), px_w: img.width(), px_h: img.height(), width_mm: area.width(), height_mm: area.height(), original: None, svg_artwork: None });
     s.transform = Affine::translate(area.origin().to_vec2());
     s.layer = layer;
     s

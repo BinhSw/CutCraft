@@ -205,7 +205,7 @@ fn place_upload(app: &mut App, wiz: &UploadWizard) {
     let layer = app.current_layer();
     let mut pic = wiz.shape.clone();
     if let ShapeKind::Image(i) = &mut pic.kind {
-        i.png = std::sync::Arc::new(wiz.png.clone());
+        i.replace_png(wiz.png.clone());
     }
     let at = Affine::translate((10.0, 10.0));
     pic.transform = at;

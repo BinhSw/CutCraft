@@ -313,11 +313,13 @@ impl Default for PanelState {
     }
 }
 
-const PAGE_PRESETS: [(&str, f64, f64); 9] = [
+const PAGE_PRESETS: [(&str, f64, f64); 11] = [
     ("Custom", 0.0, 0.0),
     ("Letter (8.5 × 11 in)", 215.9, 279.4),
     ("Legal (8.5 × 14 in)", 215.9, 355.6),
     ("A4 (210 × 297 mm)", 210.0, 297.0),
+    ("A5 (148 × 210 mm)", 148.0, 210.0),
+    ("A6 (105 × 148 mm)", 105.0, 148.0),
     ("A3 (297 × 420 mm)", 297.0, 420.0),
     ("12 × 12 in", 304.8, 304.8),
     ("12 × 24 in", 304.8, 609.6),
@@ -2324,6 +2326,9 @@ fn effects_panel(app: &mut App, ui: &mut Ui) -> Option<Action> {
 // ------------------------------------------------------------------ print & cut
 
 fn printcut_panel(app: &mut App, ui: &mut Ui) -> Option<Action> {
+    if supports_brother_print_cut(&app.doc.machine) {
+        return brother_printcut_panel(app, ui);
+    }
     let units = app.prefs.units;
     ui.heading(crate::i18n::t("Registration marks"));
     let mut r: RegMarks = app.doc.page().regmarks.clone();
@@ -2421,6 +2426,7 @@ fn printcut_panel(app: &mut App, ui: &mut Ui) -> Option<Action> {
             act = Some(Action::ExportPdf);
         }
     });
+    vector_print_export_buttons(ui, &mut act);
     ui.small(crate::i18n::t("Shapes marked “Don't print” and all cut-only lines are left out of the print."));
     if maker3 {
         return act;
@@ -2435,6 +2441,89 @@ fn printcut_panel(app: &mut App, ui: &mut Ui) -> Option<Action> {
         crate::calibrate::open(app);
     }
     act
+}
+
+fn supports_brother_print_cut(machine: &str) -> bool {
+    machine == "brother_scanncut" || machine.starts_with("brother_sdx")
+}
+
+fn brother_printcut_panel(app: &mut App, ui: &mut Ui) -> Option<Action> {
+    ui.heading(crate::i18n::t("Registration marks"));
+    let page = app.doc.page();
+    let mut marks = page.regmarks.clone();
+    let mut enabled = marks.brother_enabled();
+    if ui.checkbox(&mut enabled, crate::i18n::t("Enable Brother Print & Cut")).changed() {
+        if enabled {
+            marks.enable_brother();
+        } else {
+            marks.enabled = false;
+        }
+    }
+    if enabled {
+        ui.small(crate::i18n::t("Offsets are measured from the paper edge to the centre of the target."));
+        let [mut top, mut bottom, mut left, mut right] = [marks.top(), marks.bottom(), marks.left(), marks.right()];
+        egui::Grid::new("brother_registration_offsets").num_columns(2).show(ui, |ui| {
+            for (label, value) in [("Top offset", &mut top), ("Bottom offset", &mut bottom), ("Left offset", &mut left), ("Right offset", &mut right)] {
+                ui.label(crate::i18n::t(label));
+                len_field(ui, value, app.prefs.units);
+                ui.end_row();
+            }
+        });
+        marks.inset = left;
+        marks.inset_top = Some(top);
+        marks.inset_bottom = Some(bottom);
+        marks.inset_right = Some(right);
+        let [top, bottom, left, right] = marks.brother_ink_clearance();
+        let clearance = |mm: f64| format!("{:.2}", app.prefs.units.factor() * mm);
+        ui.small(crate::i18n::tf("Ink clearance ({}) · Top {} · Bottom {} · Left {} · Right {}", &[
+            &app.prefs.units.suffix(), &clearance(top), &clearance(bottom), &clearance(left), &clearance(right),
+        ]));
+    }
+    if marks != page.regmarks {
+        app.checkpoint();
+        app.doc.page_mut().regmarks = marks;
+    }
+    if !enabled {
+        ui.small(crate::i18n::t("Add four targets for automatic alignment on a ScanNCut DX."));
+        return None;
+    }
+
+    let valid = match cutcraft_core::regmarks::validate_brother_print(app.doc.page()) {
+        Ok(()) => true,
+        Err(e) => {
+            ui.colored_label(ui.visuals().warn_fg_color, e.to_string());
+            false
+        }
+    };
+    ui.separator();
+    let mut action = None;
+    ui.add_enabled_ui(valid, |ui| {
+        if ui.button(crate::i18n::t("Export printable SVG…")).clicked() {
+            action = Some(Action::ExportPrintSvg);
+        }
+        ui.horizontal_wrapped(|ui| {
+            if ui.button(crate::i18n::t("🖨 Print…")).clicked() {
+                action = Some(Action::Print);
+            }
+            if ui.button(crate::i18n::t("Export print PDF…")).clicked() {
+                action = Some(Action::ExportPdf);
+            }
+        });
+        vector_print_export_buttons(ui, &mut action);
+    });
+    ui.small(crate::i18n::t("Print at actual size (100%), then use Send to transfer the matching job over USB. Reprint after changing the layout or offsets."));
+    action
+}
+
+fn vector_print_export_buttons(ui: &mut Ui, action: &mut Option<Action>) {
+    ui.horizontal_wrapped(|ui| {
+        if ui.button(crate::i18n::t("Export SVG for Illustrator…")).clicked() {
+            *action = Some(Action::ExportIllustratorSvg);
+        }
+        if ui.button(crate::i18n::t("Export vector PDF…")).clicked() {
+            *action = Some(Action::ExportVectorPrintPdf);
+        }
+    });
 }
 
 // ------------------------------------------------------------------ machine
@@ -2513,6 +2602,13 @@ fn machine_panel(app: &mut App, ui: &mut Ui) -> Option<Action> {
     }
     if machine != app.doc.machine {
         app.checkpoint();
+        if !supports_brother_print_cut(&machine) {
+            for page in &mut app.doc.pages {
+                if page.regmarks.style == cutcraft_core::regmarks::MarkStyle::Brother {
+                    page.regmarks = RegMarks::default();
+                }
+            }
+        }
         app.doc.machine = machine.clone();
         app.prefs.default_machine = machine;
         // Adopt the machine's wire language as the default protocol.
@@ -2660,6 +2756,7 @@ fn send_panel(app: &mut App, ui: &mut Ui) -> Option<Action> {
     let m = machines::by_id(&app.doc.machine);
     // a Brother ScanNCut sets force, speed and blade itself: only what each group does matters
     let brother = is_brother(app);
+    let brother_print_cut = brother && app.doc.page().regmarks.brother_enabled();
     let maker3 = cutcraft_core::grbl::is_maker3(&app.doc.machine);
     let cricut = cutcraft_core::grbl::cricut_model(&app.doc.machine);
     let grbl = !brother && protocol(app) == gpgl::Protocol::Grbl;
@@ -2830,16 +2927,28 @@ fn send_panel(app: &mut App, ui: &mut Ui) -> Option<Action> {
         app.sending = false;
         app.status = prog.message.clone();
     }
-    ui.horizontal(|ui| {
-        let label = if brother { crate::i18n::t("✂ Send to ScanNCut") } else { crate::i18n::t("✂ Send") };
-        let send = ui.add_enabled(!app.sending, egui::Button::new(RichText::new(label).strong().size(16.0)));
+    let valid_layout = if brother_print_cut {
+        match cutcraft_core::regmarks::validate_brother_print(app.doc.page()) {
+            Ok(()) => true,
+            Err(e) => {
+                ui.colored_label(ui.visuals().warn_fg_color, e.to_string());
+                false
+            }
+        }
+    } else {
+        true
+    };
+    let send_buttons = |ui: &mut Ui| {
+        let label = if brother_print_cut { "Send Print & Cut to ScanNCut" } else if brother { "✂ Send to ScanNCut" } else { "✂ Send" };
+        let send = ui.add_enabled(!app.sending && valid_layout, egui::Button::new(RichText::new(crate::i18n::t(label)).strong().size(16.0)));
         if send.on_hover_text(if brother { crate::i18n::t("Send the job to the ScanNCut over USB - put the machine on its home screen first") } else { crate::i18n::t("Send the job to the cutter") }).clicked() {
             start_send(app, false);
         }
         if ui.add_enabled(!app.sending, egui::Button::new(crate::i18n::t("Test cut"))).on_hover_text(if brother { crate::i18n::t("Sends a small square-with-triangle test cut to the ScanNCut") } else { crate::i18n::t("Cuts a small square-with-triangle at the origin") }).clicked() {
             start_send(app, true);
         }
-        if brother && ui.add_enabled(!app.sending, egui::Button::new(crate::i18n::t("💾 Save .fcm…"))).on_hover_text(crate::i18n::t("Save the job as a Brother ScanNCut file for CanvasWorkspace or a USB stick")).clicked() {
+        let save_hint = if brother_print_cut { "Save the alignment job for the matching printed sheet" } else { "Save the job as a Brother ScanNCut file for CanvasWorkspace or a USB stick" };
+        if brother && ui.add_enabled(!app.sending && valid_layout, egui::Button::new(crate::i18n::t("💾 Save .fcm…"))).on_hover_text(crate::i18n::t(save_hint)).clicked() {
             let (page, plan) = (app.doc.page().clone(), app.plan.clone());
             app.save_fcm(&page, &plan, "design.fcm");
         }
@@ -2858,7 +2967,12 @@ fn send_panel(app: &mut App, ui: &mut Ui) -> Option<Action> {
         if cancel.clicked() {
             app.cancel.store(true, Ordering::Relaxed);
         }
-    });
+    };
+    if brother_print_cut {
+        ui.horizontal_wrapped(send_buttons);
+    } else {
+        ui.horizontal(send_buttons);
+    }
     if app.sending || prog.done {
         let frac = if prog.total > 0 { prog.sent as f32 / prog.total as f32 } else { 0.0 };
         ui.add(egui::ProgressBar::new(frac).show_percentage());
@@ -2867,7 +2981,9 @@ fn send_panel(app: &mut App, ui: &mut Ui) -> Option<Action> {
             ui.colored_label(Color32::LIGHT_RED, e);
         }
     }
-    if brother {
+    if brother_print_cut {
+        ui.small(crate::i18n::t("Connect the ScanNCut by USB and leave it on its home screen. Use the matching printed sheet for alignment."));
+    } else if brother {
         ui.small(crate::i18n::t("Connect the ScanNCut by USB and put it on its home screen, then Send. Do a test cut on scrap before cutting good material."));
     } else {
         ui.horizontal(|ui| {

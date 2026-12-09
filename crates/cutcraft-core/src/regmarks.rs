@@ -5,7 +5,7 @@
 //! bottom-left. The cutter's optical sensor locates these after printing.
 
 use crate::geom;
-use kurbo::{BezPath, Rect};
+use kurbo::{BezPath, Circle, Point, Rect, Shape as _};
 use serde::{Deserialize, Serialize};
 
 /// What gets printed for the cutter to find.
@@ -17,6 +17,8 @@ pub enum MarkStyle {
     /// A black box round the artwork, for the Cricut Maker 3's light sensor
     /// (on cutcutgo): 3 mm thick, 3 mm out from everything on the page.
     SensorBox,
+    /// Four circular ScanNCut Print & Cut targets.
+    Brother,
 }
 
 /// How much of the sensor box the Maker 3 scans: quicker, or more exact.
@@ -71,6 +73,11 @@ pub const SENSOR_BOX_THICKNESS: f64 = 3.0;
 /// The gap kept between the sensor box and any artwork.
 pub const SENSOR_BOX_GAP: f64 = 3.0;
 
+// The Brother target's bar extends 7 mm above its centre; the rings extend
+// 5 mm to the other sides. Leave a white area around the ink.
+const BROTHER_INK: Rect = Rect::new(-5.0, -7.0, 5.0, 5.0);
+const BROTHER_CLEAR_ZONE: Rect = Rect::new(-8.0, -10.0, 8.0, 8.0);
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RegMarks {
     pub enabled: bool,
@@ -115,7 +122,7 @@ impl RegMarks {
     pub fn right(&self) -> f64 {
         match self.style {
             MarkStyle::SensorBox => self.inset,
-            MarkStyle::Corners => self.inset_right.unwrap_or(self.inset),
+            MarkStyle::Corners | MarkStyle::Brother => self.inset_right.unwrap_or(self.inset),
         }
     }
 
@@ -123,7 +130,7 @@ impl RegMarks {
     pub fn top(&self) -> f64 {
         match self.style {
             MarkStyle::SensorBox => self.inset,
-            MarkStyle::Corners => self.inset_top.unwrap_or(self.inset),
+            MarkStyle::Corners | MarkStyle::Brother => self.inset_top.unwrap_or(self.inset),
         }
     }
 
@@ -131,8 +138,43 @@ impl RegMarks {
     pub fn bottom(&self) -> f64 {
         match self.style {
             MarkStyle::SensorBox => self.inset,
-            MarkStyle::Corners => self.inset_bottom.unwrap_or(self.inset),
+            MarkStyle::Corners | MarkStyle::Brother => self.inset_bottom.unwrap_or(self.inset),
         }
+    }
+
+    pub fn brother_enabled(&self) -> bool {
+        self.enabled && self.style == MarkStyle::Brother
+    }
+
+    pub fn enable_brother(&mut self) {
+        if self.style != MarkStyle::Brother {
+            self.style = MarkStyle::Brother;
+            self.inset = 8.0;
+            self.inset_right = Some(8.0);
+            self.inset_top = Some(9.0);
+            self.inset_bottom = Some(9.0);
+        }
+        self.enabled = true;
+    }
+
+    /// In FCM order: top-left, top-right, bottom-right, bottom-left.
+    pub fn brother_centres(&self, w: f64, h: f64) -> [Point; 4] {
+        let (l, t, r, b) = (self.left(), self.top(), w - self.right(), h - self.bottom());
+        [Point::new(l, t), Point::new(r, t), Point::new(r, b), Point::new(l, b)]
+    }
+
+    pub fn brother_clear_zones(&self, w: f64, h: f64) -> [Rect; 4] {
+        self.brother_centres(w, h).map(|p| BROTHER_CLEAR_ZONE + p.to_vec2())
+    }
+
+    /// Paper edge to nearest target ink, in top, bottom, left, right order.
+    pub fn brother_ink_clearance(&self) -> [f64; 4] {
+        [
+            self.top() + BROTHER_INK.y0,
+            self.bottom() - BROTHER_INK.y1,
+            self.left() + BROTHER_INK.x0,
+            self.right() - BROTHER_INK.x1,
+        ]
     }
 
     /// Filled outlines of the marks for printing (page coordinates).
@@ -143,6 +185,9 @@ impl RegMarks {
         if self.style == MarkStyle::SensorBox {
             // drawn round the artwork: see print_marks
             return vec![];
+        }
+        if self.style == MarkStyle::Brother {
+            return self.brother_centres(page_w, page_h).into_iter().map(brother_target).collect();
         }
         let (i, top, l, t) = (self.left(), self.top(), self.length, self.thickness);
         let sq = 5.0_f64.min(l);
@@ -172,6 +217,52 @@ impl RegMarks {
     pub fn span(&self, page_w: f64, page_h: f64) -> (f64, f64) {
         (page_w - self.left() - self.right(), page_h - self.top() - self.bottom())
     }
+}
+
+fn brother_target(centre: Point) -> BezPath {
+    let circle = |radius| Circle::new(centre, radius).to_path(0.005);
+    let mut target = circle(1.0);
+    for (outer, inner) in [(5.0, 4.0), (3.0, 2.0)] {
+        target.extend(circle(outer).elements().iter().copied());
+        target.extend(circle(inner).reverse_subpaths().elements().iter().copied());
+    }
+    let bar = Rect::new(BROTHER_INK.x0, BROTHER_INK.y0, BROTHER_INK.x1, BROTHER_INK.y0 + 1.0);
+    target.extend(geom::rect_path(bar + centre.to_vec2()).elements().iter().copied());
+    target
+}
+
+/// Check the sheet and targets before producing either half of a Brother job.
+pub fn validate_brother_print(page: &crate::doc::Page) -> anyhow::Result<()> {
+    use crate::doc::MatKind;
+    use anyhow::ensure;
+    let marks = &page.regmarks;
+    if !marks.brother_enabled() {
+        return Ok(());
+    }
+    ensure!(matches!(page.mat, MatKind::Mat12x12 | MatKind::Mat12x24), "Select a Brother 12 × 12 or 12 × 24 in mat in Page setup.");
+    let (mat_w, mat_h) = page.mat.size_mm().expect("Brother mats have physical sizes");
+    // Match Page setup's tolerance for dimensions entered in millimetres
+    // versus dimensions converted from inches.
+    let fit_tolerance = 0.01;
+    ensure!(
+        page.width.is_finite() && page.width > 0.0 && page.width <= mat_w + fit_tolerance
+            && page.height.is_finite() && page.height > 0.0 && page.height <= mat_h + fit_tolerance,
+        "The paper must fit the selected Brother mat."
+    );
+    ensure!(
+        marks.brother_ink_clearance().iter().all(|&margin| margin.is_finite() && margin >= 0.0),
+        "Move the registration targets inwards so all their ink fits on the paper."
+    );
+    let (w, h) = crate::fcm::cut_area_mm(page.mat);
+    let area = Rect::new(0.0, 0.0, w, h).intersect(page.rect());
+    let centres = marks.brother_centres(page.width, page.height);
+    ensure!(
+        centres.iter().all(|p| area.contains_rect(BROTHER_INK + p.to_vec2())),
+        "Registration targets extend beyond the Brother working area. Increase the right or bottom target offset to move them inward."
+    );
+    let zones = marks.brother_clear_zones(page.width, page.height);
+    ensure!(zones[0].x1 < zones[1].x0 && zones[0].y1 < zones[3].y0, "The registration targets are too close together. Adjust their offsets or use a larger sheet.");
+    Ok(())
 }
 
 /// The sensor box's centre line (page mm), when that's the style in use: 3 mm

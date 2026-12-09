@@ -92,14 +92,18 @@ pub enum Action {
     New,
     Open,
     Import,
+    ImportSvgArtwork,
     Save,
     SaveAs,
     ExportSvg,
+    ExportPrintSvg,
+    ExportIllustratorSvg,
     ExportSvgCut,
     ExportDxf,
     ExportGcode,
     ExportGrbl,
     ExportPdf,
+    ExportVectorPrintPdf,
     Print,
     ExportGpgl,
     ExportPlt,
@@ -541,7 +545,11 @@ impl App {
     }
 
     fn export_text(&mut self, ext: &str, label: &str, content: String) {
-        if let Some(p) = rfd::FileDialog::new().add_filter(label, &[ext]).set_file_name(format!("design.{ext}")).save_file() {
+        self.export_named(ext, label, &format!("design.{ext}"), content);
+    }
+
+    fn export_named(&mut self, ext: &str, label: &str, filename: &str, content: impl AsRef<[u8]>) {
+        if let Some(p) = rfd::FileDialog::new().add_filter(label, &[ext]).set_file_name(filename).save_file() {
             self.status = match std::fs::write(&p, content) {
                 Ok(()) => crate::i18n::tf("Exported {}", &[&(p.display())]),
                 Err(e) => crate::i18n::tf("Export failed: {}", &[&e]),
@@ -656,7 +664,12 @@ impl App {
         let Some(p) = rfd::FileDialog::new().add_filter("Brother ScanNCut", &["fcm"]).set_file_name(name).save_file() else { return };
         self.status = match std::fs::write(&p, bytes) {
             Ok(()) => {
-                let mut s = crate::i18n::tf("Saved {} - {} piece(s): {} cut, {} drawn line(s). Open it in CanvasWorkspace to cut", &[&(p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()), &summary.pieces, &summary.cut_paths, &summary.draw_paths]);
+                let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let mut s = if page.regmarks.brother_enabled() {
+                    crate::i18n::tf("Saved {} with Brother Print & Cut alignment. Use it with the matching print.", &[&name])
+                } else {
+                    crate::i18n::tf("Saved {} - {} piece(s): {} cut, {} drawn line(s). Open it in CanvasWorkspace to cut", &[&name, &summary.pieces, &summary.cut_paths, &summary.draw_paths])
+                };
                 if summary.outside_cut_area {
                     s += " · note: part of the design is outside the mat's cut area";
                 }
@@ -744,12 +757,45 @@ impl App {
                     }
                 }
             }
+            ImportSvgArtwork => {
+                if let Some(p) = rfd::FileDialog::new().add_filter("SVG artwork", &["svg", "svgz"]).pick_file() {
+                    let artwork = std::fs::read(&p).map_err(anyhow::Error::from)
+                        .and_then(|bytes| io::import_svg_artwork(&bytes, Some(self.fontdb.clone())));
+                    match artwork {
+                        Ok(mut shape) => {
+                            let name = p.file_name().unwrap_or_default().to_string_lossy();
+                            let needs_larger_page = shape.bbox().is_some_and(|b| !self.doc.page().rect().inflate(0.001, 0.001).contains_rect(b));
+                            shape.name = name.to_string();
+                            self.checkpoint();
+                            let layer = self.current_layer();
+                            self.sel = vec![self.doc.add_shape(shape, layer)];
+                            self.status = crate::i18n::tf("Imported {} as printable SVG artwork", &[&name]);
+                            if needs_larger_page {
+                                self.status += crate::i18n::t(" · Set a larger paper size in Page setup to fit the SVG artboard");
+                            }
+                        }
+                        Err(e) => self.status = crate::i18n::tf("Import failed: {}", &[&e]),
+                    }
+                }
+            }
             Save => self.save(false),
             SaveAs => self.save(true),
             ExportSvg => {
                 let s = io::export_svg(self.doc.page(), false);
                 self.export_text("svg", "SVG", s)
             }
+            ExportPrintSvg => match io::export_print_svg(self.doc.page()) {
+                Ok(svg) => self.export_named("svg", "SVG", "print.svg", svg),
+                Err(e) => self.status = e.to_string(),
+            },
+            ExportIllustratorSvg => match io::export_illustrator_svg(self.doc.page(), &self.fontdb) {
+                Ok(svg) => self.export_named("svg", "SVG", "print-illustrator.svg", svg),
+                Err(e) => self.status = e.to_string(),
+            },
+            ExportVectorPrintPdf => match io::export_vector_print_pdf(self.doc.page(), &self.fontdb) {
+                Ok(pdf) => self.export_named("pdf", "PDF", "print-vector.pdf", pdf),
+                Err(e) => self.status = e.to_string(),
+            },
             ExportSvgCut => {
                 let s = io::export_svg(self.doc.page(), true);
                 self.export_text("svg", "SVG", s)
@@ -999,6 +1045,7 @@ impl App {
                     }
                 });
                 item(ui, crate::i18n::t("Import / Merge…"), "Ctrl+I", Import);
+                item(ui, crate::i18n::t("Import SVG as artwork…"), "", ImportSvgArtwork);
                 ui.separator();
                 item(ui, crate::i18n::t("Save"), "Ctrl+S", Save);
                 item(ui, crate::i18n::t("Save As…"), "Ctrl+Shift+S", SaveAs);

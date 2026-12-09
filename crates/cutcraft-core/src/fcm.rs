@@ -15,7 +15,7 @@ use crate::geom;
 use crate::materials::{Action, Tool};
 use anyhow::{Result, anyhow};
 use fcmlib::{
-    CutData, FcmFile, FileHeader, FileType, FileVariant, Generator, Outline, Path as FcmPath, PathShape, PathTool, Piece, PieceRestrictions, PieceTable,
+    AlignmentData, CutData, FcmFile, FileHeader, FileType, FileVariant, Generator, Outline, Path as FcmPath, PathShape, PathTool, Piece, PieceRestrictions, PieceTable,
     Point as FcmPoint, SegmentBezier, SegmentLine,
 };
 use kurbo::{Affine, BezPath, PathEl, Point, Rect, Shape as _};
@@ -207,6 +207,8 @@ pub struct ExportSummary {
 /// its own blade compensation, so overcut and compensation settings are not
 /// applied.
 pub fn export(page: &Page, plan: &JobPlan) -> Result<(Vec<u8>, ExportSummary)> {
+    crate::regmarks::validate_brother_print(page)?;
+    let print_and_cut = page.regmarks.brother_enabled();
     let mat = brother_mat(page.mat);
     let mut summary = ExportSummary::default();
     let mut pieces: Vec<(u16, Piece)> = vec![];
@@ -227,6 +229,7 @@ pub fn export(page: &Page, plan: &JobPlan) -> Result<(Vec<u8>, ExportSummary)> {
             let Some(tool) = tool else { continue };
             let mut paths = leaf.cut_paths();
             if g.mirror {
+                anyhow::ensure!(!print_and_cut, "Turn off mirroring in Send to keep the cuts aligned with the printed sheet.");
                 // iron-on: cut flipped across the media
                 let flip = Affine::new([-1.0, 0.0, 0.0, 1.0, page.width, 0.0]);
                 paths = paths.into_iter().map(|p| flip * p).collect();
@@ -268,6 +271,10 @@ pub fn export(page: &Page, plan: &JobPlan) -> Result<(Vec<u8>, ExportSummary)> {
         if bb.x0 < -0.01 || bb.y0 < -0.01 || bb.x1 > area.x1 + 0.01 || bb.y1 > area.y1 + 0.01 {
             summary.outside_cut_area = true;
         }
+        if print_and_cut {
+            anyhow::ensure!(page.rect().inflate(0.01, 0.01).contains_rect(bb) && !summary.outside_cut_area,
+                "The cut paths must fit on the printed sheet and within the Brother mat's cut area.");
+        }
         pieces.push((
             pieces.len() as u16,
             Piece {
@@ -276,7 +283,7 @@ pub fn export(page: &Page, plan: &JobPlan) -> Result<(Vec<u8>, ExportSummary)> {
                 transform: Some((1.0, 0.0, 0.0, 1.0, (centre.x * UNITS) as f32, (centre.y * UNITS) as f32)),
                 expansion_limit_value: 0,
                 reduction_limit_value: 0,
-                restriction_flags: PieceRestrictions::PROHIBITION_OF_SEAM_ALLOWANCE_SETTING,
+                restriction_flags: if print_and_cut { PieceRestrictions::empty() } else { PieceRestrictions::PROHIBITION_OF_SEAM_ALLOWANCE_SETTING },
                 label: String::new(),
                 paths,
             },
@@ -286,22 +293,38 @@ pub fn export(page: &Page, plan: &JobPlan) -> Result<(Vec<u8>, ExportSummary)> {
         return Err(anyhow!("Nothing to cut - give shapes a cut style and enable a group"));
     }
     summary.pieces = pieces.len();
+    let cut_data = if print_and_cut {
+        CutData {
+            file_type: FileType::PrintAndCut,
+            mat_id: mat.id,
+            cut_width: (page.width * UNITS).round() as u32,
+            cut_height: (page.height * UNITS).round() as u32,
+            seam_allowance_width: 0,
+            alignment: Some(AlignmentData {
+                needed: true,
+                marks: page.regmarks.brother_centres(page.width, page.height).into_iter()
+                    .map(|p| fpt(Point::new(p.x * UNITS, p.y * UNITS))).collect(),
+            }),
+        }
+    } else {
+        CutData { file_type: FileType::Cut, mat_id: mat.id, cut_width: mat.cut.0, cut_height: mat.cut.1, seam_allowance_width: 2000, alignment: None }
+    };
     let file = FcmFile {
         file_header: FileHeader {
-            variant: FileVariant::FCM,
+            variant: if print_and_cut { FileVariant::VCM } else { FileVariant::FCM },
             version: "0100".into(),
             content_id: 400000002,
             short_name: String::new(),
             long_name: " ".into(),
             author_name: " ".into(),
             copyright: " ".into(),
-            thumbnail_block_size_width: mat.blocks.0,
-            thumbnail_block_size_height: mat.blocks.1,
-            thumbnail: thumbnail(&thumb_paths, mat),
-            generator: Generator::App(207), // current CanvasWorkspace
-            print_to_cut: None,
+            thumbnail_block_size_width: if print_and_cut { 3 } else { mat.blocks.0 },
+            thumbnail_block_size_height: if print_and_cut { 3 } else { mat.blocks.1 },
+            thumbnail: if print_and_cut { vec![0; 9] } else { thumbnail(&thumb_paths, mat) },
+            generator: Generator::App(if print_and_cut { 1 } else { 207 }),
+            print_to_cut: print_and_cut.then_some(true),
         },
-        cut_data: CutData { file_type: FileType::Cut, mat_id: mat.id, cut_width: mat.cut.0, cut_height: mat.cut.1, seam_allowance_width: 2000, alignment: None },
+        cut_data,
         piece_table: PieceTable { pieces },
     };
     let bytes = file.to_bytes().map_err(|e| anyhow!("Couldn't write the FCM file: {e}"))?;
@@ -396,4 +419,94 @@ fn thumbnail(paths: &[BezPath], mat: &BrotherMat) -> Vec<u8> {
         out.extend_from_slice(&bytes);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::doc::Shape;
+
+    #[test]
+    fn brother_print_and_cut_keeps_svg_fcm_and_usb_in_sync() {
+        let mut page = Page::new("Custom", 240.0, 180.0);
+        page.shapes.push(Shape::new_path(1, geom::rect_path(Rect::new(60.0, 50.0, 130.0, 90.0)), Style::default()));
+        let mut plan = JobPlan::default();
+        crate::cutjob::sync_plan(&mut plan, &page);
+        let (plain, _) = export(&page, &plan).unwrap();
+        let plain_file = FcmFile::from_bytes(&plain).unwrap();
+        assert_eq!(&plain[..8], b"#FCM0100");
+        assert!(plain_file.cut_data.alignment.is_none());
+
+        page.regmarks.enable_brother();
+        page.regmarks.inset_top = Some(13.0);
+        page.regmarks.inset_right = Some(11.0);
+        let svg = crate::io::export_print_svg(&page).unwrap();
+        assert!(svg.contains("width=\"240mm\" height=\"180mm\""));
+        assert_eq!(svg.matches("<path ").count(), 4, "only the targets belong in the print");
+
+        let (bytes, summary) = export(&page, &plan).unwrap();
+        let file = FcmFile::from_bytes(&bytes).unwrap();
+        assert_eq!(&bytes[..8], b"#VCM0100");
+        assert_eq!(file.file_header.print_to_cut, Some(true));
+        assert_eq!(file.cut_data.file_type, FileType::PrintAndCut);
+        assert_eq!((file.cut_data.cut_width, file.cut_data.cut_height), (24000, 18000));
+        let alignment = file.cut_data.alignment.unwrap();
+        assert!(alignment.needed);
+        let centres: Vec<_> = alignment.marks.iter().map(|p| (p.x, p.y)).collect();
+        assert_eq!(centres, [(800, 1300), (22900, 1300), (22900, 17100), (800, 17100)]);
+        for ((x, y), mark) in centres.into_iter().zip(crate::regmarks::print_marks(&page)) {
+            assert!(svg.contains(&mark.to_svg()));
+            let bounds = mark.bounding_box();
+            assert!((bounds.x0 + 5.0 - x as f64 / UNITS).abs() < 0.01);
+            assert!((bounds.y0 + 7.0 - y as f64 / UNITS).abs() < 0.01);
+        }
+        assert_eq!(file.piece_table.pieces[0].1.transform, plain_file.piece_table.pieces[0].1.transform);
+        assert_eq!(summary.cut_paths, 1);
+        let transfers = crate::brother_usb::download_command(&bytes);
+        assert_eq!(transfers[transfers.len() - 2], bytes);
+    }
+
+    #[test]
+    fn invalid_brother_target_positions_block_both_exports() {
+        let mut page = Page::new("Custom", 240.0, 180.0);
+        page.regmarks.enable_brother();
+        page.regmarks.inset_top = Some(5.0);
+        let plan = JobPlan::default();
+        assert!(crate::io::export_print_svg(&page).unwrap_err().to_string().contains("fits on the paper"));
+        assert!(export(&page, &plan).unwrap_err().to_string().contains("fits on the paper"));
+    }
+
+    #[test]
+    fn printed_artwork_can_overlap_brother_targets() {
+        let mut page = Page::new("Custom", 240.0, 180.0);
+        page.regmarks.enable_brother();
+        page.regmarks.inset_top = Some(13.0);
+        let artwork = Style { fill: Some(Rgba::BLACK), cut: CutStyle::NoCut, ..Style::default() };
+        page.shapes.push(Shape::new_path(1, geom::rect_path(Rect::new(5.0, 10.0, 11.0, 17.0)), artwork));
+        page.shapes.push(Shape::new_path(2, geom::rect_path(Rect::new(60.0, 50.0, 130.0, 90.0)), Style::default()));
+        let mut plan = JobPlan::default();
+        crate::cutjob::sync_plan(&mut plan, &page);
+        let svg = crate::io::export_print_svg(&page).unwrap();
+        assert_eq!(svg.matches("<path ").count(), 5);
+        let (bytes, summary) = export(&page, &plan).unwrap();
+        assert_eq!(summary.cut_paths, 1);
+        assert!(FcmFile::from_bytes(&bytes).unwrap().cut_data.alignment.unwrap().needed);
+    }
+
+    #[test]
+    fn nominal_brother_mat_sizes_fit_with_targets_inside_the_working_area() {
+        for (mat, height) in [(MatKind::Mat12x12, 304.8), (MatKind::Mat12x24, 609.6)] {
+            let mut page = Page::new("Full mat", 304.8, height);
+            page.mat = mat;
+            page.regmarks.enable_brother();
+            let err = crate::regmarks::validate_brother_print(&page).unwrap_err();
+            assert!(err.to_string().contains("targets extend beyond the Brother working area"));
+            page.regmarks.inset_right = Some(14.0);
+            page.regmarks.inset_bottom = Some(12.0);
+            assert!(crate::regmarks::validate_brother_print(&page).is_ok());
+            page.width = 305.0;
+            let err = crate::regmarks::validate_brother_print(&page).unwrap_err();
+            assert!(err.to_string().contains("paper must fit"));
+        }
+    }
 }

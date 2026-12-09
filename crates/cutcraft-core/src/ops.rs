@@ -855,7 +855,7 @@ pub fn image_mask(doc: &mut Document, sel: &[ShapeId], keep_inside: bool, remove
             Some((png, w, h, kept, orig)) => {
                 s.transform = s.transform * Affine::translate(kept.origin().to_vec2());
                 if let ShapeKind::Image(img) = &mut s.kind {
-                    img.png = std::sync::Arc::new(png);
+                    img.replace_png(png);
                     (img.px_w, img.px_h) = (w, h);
                     (img.width_mm, img.height_mm) = (kept.width(), kept.height());
                     img.original = orig.map(std::sync::Arc::new);
@@ -863,7 +863,7 @@ pub fn image_mask(doc: &mut Document, sel: &[ShapeId], keep_inside: bool, remove
             }
             None => {
                 if let ShapeKind::Image(img) = &mut s.kind {
-                    img.png = std::sync::Arc::new(masked);
+                    img.replace_png(masked);
                     img.original = Some(original);
                 }
             }

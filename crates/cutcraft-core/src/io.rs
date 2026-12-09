@@ -3,14 +3,15 @@
 //! - `.cutcraft` native: gzip-compressed JSON of the Document.
 //! - SVG import (usvg) and export.
 //! - DXF import (LINE, LWPOLYLINE, POLYLINE, CIRCLE, ARC, SPLINE control polygon) and export (R12).
-//! - PDF export for Print & Cut (vector, with registration marks).
+//! - SVG and PDF export for Print & Cut (vector, with registration marks).
 //! - PNG/JPEG/GIF/BMP/TIFF import as image shapes.
 //! - `.studio3` (Silhouette Studio 3+) outlines and pictures: see `studio3.rs`.
 
-use crate::doc::{Document, ImageData, Page, Rgba, Shape, ShapeKind, Style};
+use crate::doc::{Document, ImageData, Page, Rgba, Shape, ShapeKind, Style, SvgArtwork};
 use crate::geom::{self, Polyline};
 use anyhow::{Context, Result, bail};
 use kurbo::{Affine, BezPath, PathEl, Point, Shape as _};
+use std::borrow::Cow;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::Arc;
@@ -185,32 +186,91 @@ pub fn import_image(bytes: &[u8]) -> Result<Shape> {
     let k = (MAX_IMAGE_MM / wmm.max(hmm)).min(1.0);
     wmm *= k;
     hmm *= k;
-    Ok(Shape {
+    Ok(image_shape(ImageData { png: Arc::new(png), px_w: w, px_h: h, width_mm: wmm, height_mm: hmm, original: None, svg_artwork: None }))
+}
+
+fn image_shape(img: ImageData) -> Shape {
+    Shape {
         id: 0,
         name: String::new(),
         layer: 0,
         transform: Affine::IDENTITY,
         style: Style { fill: None, stroke: None, stroke_width: 0.0, cut: crate::doc::CutStyle::NoCut, no_print: false },
-        kind: ShapeKind::Image(ImageData { png: Arc::new(png), px_w: w, px_h: h, width_mm: wmm, height_mm: hmm, original: None }),
+        kind: ShapeKind::Image(img),
         locked: false,
         hidden: false,
         effects: Vec::new(),
-    })
+    }
 }
 
 // ------------------------------------------------------------------ SVG
 
-const PX_TO_MM: f64 = 25.4 / 96.0;
+const SVG_DPI: f32 = 96.0;
 
-pub fn import_svg(data: &[u8], fontdb: Option<Arc<fontdb::Database>>) -> Result<Vec<Shape>> {
-    let mut opt = usvg::Options::default();
+fn svg_bytes(data: &[u8]) -> Result<Cow<'_, [u8]>> {
+    if data.starts_with(&[0x1f, 0x8b]) {
+        Ok(Cow::Owned(usvg::decompress_svgz(data)?))
+    } else {
+        Ok(Cow::Borrowed(data))
+    }
+}
+
+fn svg_options(data: &[u8], fontdb: Option<Arc<fontdb::Database>>) -> usvg::Options<'static> {
+    // Illustrator's Save As SVG writes point-sized artwork with px suffixes.
+    // Keep CSS's 96 px/in for other producers. DPI also resolves any physical
+    // units in the SVG, so a width expressed in mm retains its physical size.
+    let svg_start = data.windows(4).position(|x| x == b"<svg").unwrap_or(data.len());
+    let illustrator = data[..svg_start].windows(b"Generator: Adobe Illustrator".len())
+        .any(|x| x == b"Generator: Adobe Illustrator");
+    let mut opt = usvg::Options { dpi: if illustrator { 72.0 } else { SVG_DPI }, ..Default::default() };
     if let Some(db) = fontdb {
         opt.fontdb = db;
     }
-    let tree = usvg::Tree::from_data(data, &opt)?;
+    opt
+}
+
+pub fn import_svg(data: &[u8], fontdb: Option<Arc<fontdb::Database>>) -> Result<Vec<Shape>> {
+    let data = svg_bytes(data)?;
+    let opt = svg_options(&data, fontdb);
+    let tree = usvg::Tree::from_data(&data, &opt)?;
     let mut out = vec![];
-    collect_svg(tree.root(), &mut out);
+    collect_svg(tree.root(), 25.4 / f64::from(opt.dpi), &mut out);
     Ok(out.into_iter().map(|p| Shape::new_path(0, p.path, p.style)).collect())
+}
+
+/// Import the whole SVG viewport as one print-only object. Retain the vector
+/// source for SVG export and render a bounded preview for the canvas and PDF.
+pub fn import_svg_artwork(data: &[u8], fontdb: Option<Arc<fontdb::Database>>) -> Result<Shape> {
+    use resvg::tiny_skia::{Pixmap, Transform};
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+    let data = svg_bytes(data)?;
+    let mut opt = svg_options(&data, fontdb);
+    // SVG embedded as an image cannot resolve external image references.
+    let linked_image = Arc::new(AtomicBool::new(false));
+    let found_link = linked_image.clone();
+    opt.image_href_resolver.resolve_string = Box::new(move |_, _| {
+        found_link.store(true, Relaxed);
+        None
+    });
+    let tree = usvg::Tree::from_data(&data, &opt)?;
+    if linked_image.load(Relaxed) {
+        bail!("This SVG uses linked images. Embed the images in the SVG before importing it as artwork.");
+    }
+    let (w, h) = (tree.size().width(), tree.size().height());
+    let scale = (DEFAULT_PPI as f32 / opt.dpi).min(4096.0 / w.max(h));
+    let (px_w, px_h) = ((w * scale).ceil().max(1.0) as u32, (h * scale).ceil().max(1.0) as u32);
+    let mut preview = Pixmap::new(px_w, px_h).context("Couldn't allocate the SVG artwork preview")?;
+    resvg::render(&tree, Transform::from_scale(px_w as f32 / w, px_h as f32 / h), &mut preview.as_mut());
+    Ok(image_shape(ImageData {
+        png: Arc::new(preview.encode_png()?),
+        px_w,
+        px_h,
+        width_mm: f64::from(w) * 25.4 / f64::from(opt.dpi),
+        height_mm: f64::from(h) * 25.4 / f64::from(opt.dpi),
+        original: None,
+        svg_artwork: Some(SvgArtwork { source: Arc::new(data.into_owned()) }),
+    }))
 }
 
 /// An SVG for cutting, such as an icon from the web: scaled so its longer
@@ -220,7 +280,7 @@ pub fn import_svg(data: &[u8], fontdb: Option<Arc<fontdb::Database>>) -> Result<
 pub fn import_svg_for_cutting(data: &[u8], size: f64) -> Result<Vec<Shape>> {
     let tree = usvg::Tree::from_data(data, &usvg::Options::default())?;
     let mut pieces = vec![];
-    collect_svg(tree.root(), &mut pieces);
+    collect_svg(tree.root(), 25.4 / f64::from(SVG_DPI), &mut pieces);
     // the drawing's extent, strokes included
     let mut bb: Option<kurbo::Rect> = None;
     for p in &pieces {
@@ -266,17 +326,17 @@ fn color_of(p: &usvg::Paint) -> Option<Rgba> {
     }
 }
 
-fn collect_svg(g: &usvg::Group, out: &mut Vec<SvgPiece>) {
+fn collect_svg(g: &usvg::Group, px_to_mm: f64, out: &mut Vec<SvgPiece>) {
     for n in g.children() {
         match n {
-            usvg::Node::Group(g) => collect_svg(g, out),
-            usvg::Node::Text(t) => collect_svg(t.flattened(), out),
+            usvg::Node::Group(g) => collect_svg(g, px_to_mm, out),
+            usvg::Node::Text(t) => collect_svg(t.flattened(), px_to_mm, out),
             usvg::Node::Path(p) => {
                 if !p.is_visible() {
                     continue;
                 }
                 let t = p.abs_transform();
-                let a = Affine::scale(PX_TO_MM)
+                let a = Affine::scale(px_to_mm)
                     * Affine::new([t.sx as f64, t.ky as f64, t.kx as f64, t.sy as f64, t.tx as f64, t.ty as f64]);
                 let mut b = BezPath::new();
                 let pt = |p: usvg::tiny_skia_path::Point| Point::new(p.x as f64, p.y as f64);
@@ -296,7 +356,7 @@ fn collect_svg(g: &usvg::Group, out: &mut Vec<SvgPiece>) {
                 let style = Style {
                     fill,
                     stroke: stroke.or(if fill.is_none() { Some(Rgba::BLACK) } else { None }),
-                    stroke_width: p.stroke().map(|s| s.width().get() as f64 * PX_TO_MM).unwrap_or(0.25),
+                    stroke_width: p.stroke().map(|s| s.width().get() as f64 * px_to_mm).unwrap_or(0.25),
                     cut: crate::doc::CutStyle::Cut,
                     no_print: false,
                 };
@@ -317,53 +377,149 @@ fn svg_d(paths: &[BezPath]) -> String {
 }
 
 pub fn export_svg(page: &Page, only_cut_lines: bool) -> String {
+    let mode = if only_cut_lines { SvgPage::CutLines } else { SvgPage::Design };
+    write_svg(page, mode).expect("ordinary SVG export embeds artwork without reparsing it")
+}
+
+pub fn export_print_svg(page: &Page) -> Result<String> {
+    crate::regmarks::validate_brother_print(page)?;
+    write_svg(page, SvgPage::Print)
+}
+
+/// Editable print artwork for Illustrator, in a point-sized artboard.
+pub fn export_illustrator_svg(page: &Page, fontdb: &Arc<fontdb::Database>) -> Result<String> {
+    crate::regmarks::validate_brother_print(page)?;
+    write_svg(page, SvgPage::Illustrator(fontdb))
+}
+
+/// Convert the printable sheet to PDF, including retained SVG as vector paths.
+pub fn export_vector_print_pdf(page: &Page, fontdb: &Arc<fontdb::Database>) -> Result<Vec<u8>> {
+    let svg = export_illustrator_svg(page, fontdb)?;
+    let opt = svg2pdf::usvg::Options { dpi: SVG_DPI, ..Default::default() };
+    let tree = svg2pdf::usvg::Tree::from_str(&svg, &opt)?;
+    let options = svg2pdf::ConversionOptions {
+        raster_scale: DEFAULT_PPI as f32 / SVG_DPI,
+        embed_text: false,
+        ..Default::default()
+    };
+    svg2pdf::to_pdf(&tree, options, svg2pdf::PageOptions { dpi: SVG_DPI })
+        .map_err(|error| anyhow::anyhow!("Couldn't export the vector PDF: {error}"))
+}
+
+enum SvgPage<'a> {
+    Design,
+    CutLines,
+    Print,
+    Illustrator(&'a Arc<fontdb::Database>),
+}
+
+fn visible_leaves(page: &Page) -> impl Iterator<Item = Shape> + '_ {
+    page.shapes.iter().filter(|s| page.is_visible(s)).flat_map(Shape::leaves).filter(|leaf| !leaf.hidden)
+}
+
+fn is_printable(leaf: &Shape) -> bool {
+    !leaf.style.no_print && (leaf.is_image() || leaf.style.fill.is_some())
+}
+
+fn write_svg(page: &Page, mode: SvgPage<'_>) -> Result<String> {
+    let only_cut_lines = matches!(mode, SvgPage::CutLines);
+    let print = matches!(mode, SvgPage::Print | SvgPage::Illustrator(_));
+    let (width, height, version) = if matches!(mode, SvgPage::Illustrator(_)) {
+        (format!("{:.8}pt", page.width * 72.0 / 25.4), format!("{:.8}pt", page.height * 72.0 / 25.4), " version=\"1.0\"")
+    } else {
+        (format!("{}mm", page.width), format!("{}mm", page.height), "")
+    };
     let mut s = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" width=\"{w}mm\" height=\"{h}mm\" viewBox=\"0 0 {w} {h}\">\n",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<svg{version} xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" width=\"{width}\" height=\"{height}\" viewBox=\"0 0 {w} {h}\">\n",
         w = page.width,
         h = page.height
     );
-    for shape in &page.shapes {
-        if !page.is_visible(shape) {
+    for (index, leaf) in visible_leaves(page).enumerate() {
+        if print && !is_printable(&leaf) {
             continue;
         }
-        for leaf in shape.leaves() {
-            if leaf.hidden {
+        if let ShapeKind::Image(img) = &leaf.kind {
+            if only_cut_lines {
                 continue;
             }
-            if let ShapeKind::Image(img) = &leaf.kind {
-                if only_cut_lines {
-                    continue;
-                }
-                let c = leaf.transform.as_coeffs();
-                s += &format!(
-                    "  <image transform=\"matrix({} {} {} {} {} {})\" width=\"{}\" height=\"{}\" xlink:href=\"data:image/png;base64,{}\"/>\n",
-                    c[0], c[1], c[2], c[3], c[4], c[5], img.width_mm, img.height_mm, b64(&img.png)
-                );
+            if let SvgPage::Illustrator(fontdb) = mode
+                && let Some(artwork) = &img.svg_artwork
+            {
+                inline_svg_artwork(&mut s, &leaf, img, artwork, fontdb, index)?;
                 continue;
             }
-            let paths = if only_cut_lines { leaf.cut_paths() } else { leaf.world_paths() };
-            if paths.is_empty() {
-                continue;
-            }
-            // colour, plus an opacity attribute when it isn't opaque
-            let paint = |c: Option<crate::doc::Rgba>, what: &str| match c {
-                None => "\"none\"".to_string(),
-                Some(c) if c.3 == 255 => format!("\"{}\"", c.rgb_hex()),
-                Some(c) => format!("\"{}\" {what}-opacity=\"{:.3}\"", c.rgb_hex(), c.3 as f64 / 255.0),
+            let c = leaf.transform.as_coeffs();
+            let (mime, bytes) = match &img.svg_artwork {
+                Some(artwork) => ("image/svg+xml", &artwork.source),
+                None => ("image/png", &img.png),
             };
-            let fill = if only_cut_lines { paint(None, "fill") } else { paint(leaf.style.fill, "fill") };
-            let stroke = paint(leaf.style.stroke, "stroke");
             s += &format!(
-                "  <path d=\"{}\" fill={} fill-rule=\"evenodd\" stroke={} stroke-width=\"{}\"/>\n",
-                svg_d(&paths),
-                fill,
-                stroke,
-                leaf.style.stroke_width.max(0.05)
+                "  <image transform=\"matrix({} {} {} {} {} {})\" width=\"{}\" height=\"{}\" xlink:href=\"data:{};base64,{}\"/>\n",
+                c[0], c[1], c[2], c[3], c[4], c[5], img.width_mm, img.height_mm, mime, b64(bytes)
             );
+            continue;
         }
+        let paths = if only_cut_lines { leaf.cut_paths() } else { leaf.world_paths() };
+        if paths.is_empty() {
+            continue;
+        }
+        // colour, plus an opacity attribute when it isn't opaque
+        let paint = |c: Option<crate::doc::Rgba>, what: &str| match c {
+            None => "\"none\"".to_string(),
+            Some(c) if c.3 == 255 => format!("\"{}\"", c.rgb_hex()),
+            Some(c) => format!("\"{}\" {what}-opacity=\"{:.3}\"", c.rgb_hex(), c.3 as f64 / 255.0),
+        };
+        let fill = if only_cut_lines { paint(None, "fill") } else { paint(leaf.style.fill, "fill") };
+        let stroke = paint(if print { None } else { leaf.style.stroke }, "stroke");
+        s += &format!(
+            "  <path d=\"{}\" fill={} fill-rule=\"evenodd\" stroke={} stroke-width=\"{}\"/>\n",
+            svg_d(&paths),
+            fill,
+            stroke,
+            leaf.style.stroke_width.max(0.05)
+        );
+    }
+    if print {
+        s += "  <g id=\"registration_marks\" fill=\"#000000\" fill-rule=\"evenodd\">\n";
+        for path in crate::regmarks::print_marks(page) {
+            s += &format!("    <path d=\"{}\"/>\n", svg_d(&[path]));
+        }
+        s += "  </g>\n";
     }
     s += "</svg>\n";
-    s
+    Ok(s)
+}
+
+fn inline_svg_artwork(
+    out: &mut String,
+    leaf: &Shape,
+    image: &ImageData,
+    artwork: &SvgArtwork,
+    fontdb: &Arc<fontdb::Database>,
+    index: usize,
+) -> Result<()> {
+    let mut opt = svg_options(&artwork.source, Some(fontdb.clone()));
+    opt.image_href_resolver.resolve_string = Box::new(|_, _| None);
+    let tree = usvg::Tree::from_data(&artwork.source, &opt)
+        .with_context(|| format!("Couldn't read SVG artwork {}", leaf.display_name()))?;
+    if tree.root().children().is_empty() {
+        return Ok(());
+    }
+    // Normalize CSS and prefix resource IDs before lifting the artwork into the
+    // export, so separate imports can carry gradients, clips and filters with
+    // identical names.
+    let prefix = format!("art{index}_");
+    let svg = tree.to_string(&usvg::WriteOptions { id_prefix: Some(prefix.clone()), ..Default::default() });
+    let body = svg.split_once('>').and_then(|(_, rest)| rest.trim_end().strip_suffix("</svg>"))
+        .context("Couldn't assemble the editable SVG artwork")?;
+    let (w, h) = (tree.size().width(), tree.size().height());
+    let t = leaf.transform * Affine::scale_non_uniform(image.width_mm / f64::from(w), image.height_mm / f64::from(h));
+    let [a, b, c, d, e, f] = t.as_coeffs();
+    let clip = format!("cc_artwork_viewport_{index}");
+    out.push_str(&format!(
+        "  <defs><clipPath id=\"{clip}\"><rect width=\"{w}\" height=\"{h}\"/></clipPath></defs>\n  <g transform=\"matrix({a} {b} {c} {d} {e} {f})\"><g clip-path=\"url(#{clip})\">{body}</g></g>\n"
+    ));
+    Ok(())
 }
 
 fn b64(d: &[u8]) -> String {
@@ -543,10 +699,11 @@ pub fn export_dxf(page: &Page) -> String {
 
 /// Write a single-page vector PDF of the printable artwork plus registration marks.
 pub fn export_print_pdf(page: &Page, path: &Path) -> Result<()> {
+    crate::regmarks::validate_brother_print(page)?;
     let mm = 72.0 / 25.4;
     let (w, h) = (page.width * mm, page.height * mm);
     let mut content = String::new();
-    let mut images: Vec<(String, Vec<u8>, u32, u32)> = vec![];
+    let mut images = vec![];
     // PDF y-up: flip
     content += &format!("1 0 0 -1 0 {h} cm {mm} 0 0 {mm} 0 0 cm\n");
     let path_ops = |paths: &[BezPath]| -> String {
@@ -573,14 +730,14 @@ pub fn export_print_pdf(page: &Page, path: &Path) -> Result<()> {
                 continue;
             }
             if let ShapeKind::Image(img) = &leaf.kind {
-                let dec = image::load_from_memory(&img.png)?.to_rgb8();
+                let dec = image::load_from_memory(&img.png)?.into_rgba8();
                 let name = format!("Im{}", images.len());
                 let c = leaf.transform.as_coeffs();
                 content += &format!(
                     "q {} {} {} {} {} {} cm {} 0 0 {} 0 0 cm 1 0 0 -1 0 1 cm /{} Do Q\n",
                     c[0], c[1], c[2], c[3], c[4], c[5], img.width_mm, img.height_mm, name
                 );
-                images.push((name, dec.into_raw(), img.px_w, img.px_h));
+                images.push(dec);
                 continue;
             }
             let paths = leaf.world_paths();
@@ -603,8 +760,8 @@ pub fn export_print_pdf(page: &Page, path: &Path) -> Result<()> {
     objs.push(b"<< /Type /Catalog /Pages 2 0 R >>".to_vec());
     objs.push(b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec());
     let mut xobjs = String::new();
-    for (i, (name, _, _, _)) in images.iter().enumerate() {
-        xobjs += &format!("/{} {} 0 R ", name, 5 + i);
+    for i in 0..images.len() {
+        xobjs += &format!("/Im{i} {} 0 R ", 5 + i);
     }
     objs.push(
         format!(
@@ -616,19 +773,21 @@ pub fn export_print_pdf(page: &Page, path: &Path) -> Result<()> {
     stream.extend(content.as_bytes());
     stream.extend(b"\nendstream");
     objs.push(stream);
-    for (_, rgb, pw, ph) in &images {
-        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
-        z.write_all(rgb)?;
-        let data = z.finish()?;
-        let mut o = format!(
-            "<< /Type /XObject /Subtype /Image /Width {pw} /Height {ph} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /Length {} >>\nstream\n",
-            data.len()
-        )
-        .into_bytes();
-        o.extend(data);
-        o.extend(b"\nendstream");
-        objs.push(o);
+    let mut masks = vec![];
+    for img in &images {
+        let (w, h) = img.dimensions();
+        let mask = if img.pixels().any(|p| p.0[3] < 255) {
+            let id = 5 + images.len() + masks.len();
+            let alpha: Vec<_> = img.pixels().map(|p| p.0[3]).collect();
+            masks.push(pdf_image_stream(&alpha, w, h, "DeviceGray", None)?);
+            Some(id)
+        } else {
+            None
+        };
+        let rgb: Vec<_> = img.pixels().flat_map(|p| [p.0[0], p.0[1], p.0[2]]).collect();
+        objs.push(pdf_image_stream(&rgb, w, h, "DeviceRGB", mask)?);
     }
+    objs.extend(masks);
     let mut out = b"%PDF-1.4\n".to_vec();
     let mut offsets = vec![];
     for (i, o) in objs.iter().enumerate() {
@@ -645,6 +804,100 @@ pub fn export_print_pdf(page: &Page, path: &Path) -> Result<()> {
     out.extend(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n", objs.len() + 1, xref).as_bytes());
     std::fs::write(path, out)?;
     Ok(())
+}
+
+fn pdf_image_stream(pixels: &[u8], width: u32, height: u32, color_space: &str, mask: Option<usize>) -> Result<Vec<u8>> {
+    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    z.write_all(pixels)?;
+    let data = z.finish()?;
+    let mask = mask.map_or_else(String::new, |id| format!(" /SMask {id} 0 R"));
+    let mut obj = format!(
+        "<< /Type /XObject /Subtype /Image /Width {width} /Height {height} /ColorSpace /{color_space} /BitsPerComponent 8 /Filter /FlateDecode /Length {}{mask} >>\nstream\n",
+        data.len()
+    ).into_bytes();
+    obj.extend(data);
+    obj.extend(b"\nendstream");
+    Ok(obj)
+}
+
+#[cfg(test)]
+mod svg_artwork_tests {
+    use super::*;
+
+    const ILLUSTRATOR_SVG: &[u8] = br#"<!-- Generator: Adobe Illustrator -->
+<svg xmlns="http://www.w3.org/2000/svg" width="144px" height="144px" viewBox="0 0 144 144">
+  <style>.faint { opacity: .04 }</style>
+  <g class="faint"><path fill-rule="nonzero" d="M52 52h24v24H52z M68 52h24v24H68z"/></g>
+</svg>"#;
+
+    #[test]
+    fn illustrator_artwork_retains_size_opacity_and_vector_source() {
+        let art = import_svg_artwork(ILLUSTRATOR_SVG, None).unwrap();
+        let ShapeKind::Image(img) = &art.kind else { panic!("expected printable artwork") };
+        assert_eq!((img.width_mm, img.height_mm), (50.8, 50.8));
+        assert_eq!(img.svg_artwork.as_ref().unwrap().source.as_slice(), ILLUSTRATOR_SVG);
+        let preview = image::load_from_memory(&img.png).unwrap().into_rgba8();
+        let alpha = |x: u32| preview.get_pixel(x * img.px_w / 144, 60 * img.px_h / 144).0[3];
+        assert_eq!(alpha(44), 0);
+        assert!((9..=11).contains(&alpha(60)));
+        assert_eq!(alpha(72), alpha(60), "nonzero overlap retains group opacity");
+
+        let mut page = Page::new("SVG artboard", 50.8, 50.8);
+        page.regmarks.enable_brother();
+        page.shapes.push(art);
+        let mut doc = Document::default();
+        doc.pages[0] = page;
+        let reopened: Document = serde_json::from_slice(&serde_json::to_vec(&doc).unwrap()).unwrap();
+        let svg = export_print_svg(reopened.page()).unwrap();
+        assert!(svg.contains(&format!("data:image/svg+xml;base64,{}", b64(ILLUSTRATOR_SVG))));
+        assert!(svg.contains("width=\"50.8mm\" height=\"50.8mm\""));
+        assert_eq!(svg.matches("<path ").count(), 4, "the embedded artwork remains separate from the targets");
+        let mut plan = crate::cutjob::JobPlan::default();
+        crate::cutjob::sync_plan(&mut plan, reopened.page());
+        assert!(crate::fcm::export(reopened.page(), &plan).unwrap_err().to_string().contains("Nothing to cut"));
+    }
+
+    #[test]
+    fn artwork_and_paths_share_illustrator_scaling_without_rescaling_other_svg() {
+        let illustrator = import_svg(ILLUSTRATOR_SVG, None).unwrap();
+        assert!((illustrator[0].bbox().unwrap().width() - 40.0 * 25.4 / 72.0).abs() < 0.001);
+        let source = std::str::from_utf8(ILLUSTRATOR_SVG).unwrap();
+        let plain = source.replace("<!-- Generator: Adobe Illustrator -->", "");
+        let ShapeKind::Image(img) = import_svg_artwork(plain.as_bytes(), None).unwrap().kind else { panic!("expected artwork") };
+        assert_eq!(img.width_mm, 38.1);
+        let units = source.replace("144px", "50.8mm");
+        let ShapeKind::Image(img) = import_svg_artwork(units.as_bytes(), None).unwrap().kind else { panic!("expected artwork") };
+        assert!((img.width_mm - 50.8).abs() < 0.001);
+    }
+
+    #[test]
+    fn illustrator_svg_and_vector_pdf_preserve_artwork_as_paths() {
+        let fontdb = Arc::new(fontdb::Database::new());
+        let art = import_svg_artwork(ILLUSTRATOR_SVG, None).unwrap();
+        let mut page = Page::new("Vector print", 50.8, 76.2);
+        page.regmarks.enable_brother();
+        page.shapes.push(art);
+        let hidden_print = Style { fill: Some(Rgba::RED), no_print: true, ..Default::default() };
+        page.shapes.push(Shape::new_path(2, geom::rect_path(kurbo::Rect::new(12.0, 12.0, 30.0, 30.0)), hidden_print));
+
+        let svg = export_illustrator_svg(&page, &fontdb).unwrap();
+        assert!(svg.contains("version=\"1.0\" xmlns="));
+        assert!(svg.contains("width=\"144.00000000pt\" height=\"216.00000000pt\""));
+        assert!(svg.contains("opacity=\"0.04\""));
+        assert!(svg.contains("id=\"registration_marks\""));
+        assert!(!svg.contains("<image"));
+        assert!(!svg.contains("#ff0000"));
+
+        let pdf = lopdf::Document::load_mem(&export_vector_print_pdf(&page, &fontdb).unwrap()).unwrap();
+        assert_eq!(pdf.get_pages().len(), 1);
+        assert!(!pdf.objects.values().any(|obj| {
+            obj.as_stream().is_ok_and(|s| matches!(s.dict.get(b"Subtype").and_then(lopdf::Object::as_name), Ok(b"Image")))
+        }));
+        let (_, page_id) = pdf.get_pages().into_iter().next().unwrap();
+        let dimensions = pdf.get_dictionary(page_id).unwrap().get(b"MediaBox").unwrap().as_array().unwrap();
+        let point = |i: usize| dimensions[i].as_float().unwrap();
+        assert!((point(2) - 144.0).abs() < 0.01 && (point(3) - 216.0).abs() < 0.01);
+    }
 }
 
 // ------------------------------------------------------------------ G-code
