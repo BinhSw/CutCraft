@@ -452,6 +452,7 @@ pub fn show(app: &mut App, ctx: &egui::Context, ui: &mut Ui) -> bool {
 
         // cut / save this mat
         let brother = crate::panels::is_brother(app);
+        let registered = app.doc.pages[view.prep.mats[mi].page].regmarks.brother_enabled();
         let prog = app.progress.lock().map(|p| p.clone()).unwrap_or_default();
         if app.sending && prog.done {
             app.sending = false;
@@ -459,7 +460,7 @@ pub fn show(app: &mut App, ctx: &egui::Context, ui: &mut Ui) -> bool {
         }
         let label = if brother { crate::i18n::t("✂  Send this mat to ScanNCut") } else { crate::i18n::t("✂  Cut this mat") };
         let go = egui::Button::new(RichText::new(label).strong().size(16.0).color(Color32::WHITE)).fill(ACCENT).min_size(egui::vec2(ui.available_width(), 36.0)).corner_radius(egui::CornerRadius::same(18));
-        if ui.add_enabled(!app.sending, go).clicked() {
+        if ui.add_enabled(!app.sending && !registered, go).clicked() {
             let page = prepare::mat_page(&app.doc, &view.prep.mats[mi]);
             let plan = prepare::mat_plan(&app.plan, &view.prep.mats[mi]);
             if brother {
@@ -480,9 +481,12 @@ pub fn show(app: &mut App, ctx: &egui::Context, ui: &mut Ui) -> bool {
             }
         }
         if brother {
+            if registered {
+                ui.small(crate::i18n::t("Use the Send tab for Brother Print & Cut. It keeps the layout of the printed page."));
+            }
             ui.horizontal(|ui| {
                 ui.small(crate::i18n::t("Put the ScanNCut on its home screen first."));
-                if ui.add_enabled(!app.sending, egui::Button::new(crate::i18n::t("💾 Save .fcm…")).small()).on_hover_text(crate::i18n::t("Save this mat as a file for CanvasWorkspace or a USB stick")).clicked() {
+                if ui.add_enabled(!app.sending && !registered, egui::Button::new(crate::i18n::t("💾 Save .fcm…")).small()).on_hover_text(crate::i18n::t("Save this mat as a file for CanvasWorkspace or a USB stick")).clicked() {
                     let page = prepare::mat_page(&app.doc, &view.prep.mats[mi]);
                     let plan = prepare::mat_plan(&app.plan, &view.prep.mats[mi]);
                     app.save_fcm(&page, &plan, &format!("mat-{}.fcm", mi + 1));

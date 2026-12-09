@@ -161,10 +161,10 @@ mod opt_path {
     }
 }
 
-/// Raster image. Placed in local coords at (0,0)-(width_mm,height_mm).
+/// Printable artwork placed at (0,0)-(width_mm,height_mm) in local coordinates.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ImageData {
-    /// Encoded PNG bytes.
+    /// Encoded PNG bytes for the canvas and the raster print path.
     #[serde(with = "b64")]
     pub png: Arc<Vec<u8>>,
     pub px_w: u32,
@@ -174,6 +174,22 @@ pub struct ImageData {
     /// The picture before it was first erased (for the Restore brush).
     #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_b64")]
     pub original: Option<Arc<Vec<u8>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub svg_artwork: Option<SvgArtwork>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SvgArtwork {
+    #[serde(with = "b64")]
+    pub source: Arc<Vec<u8>>,
+}
+
+impl ImageData {
+    /// Pixel edits replace the artwork with a raster version.
+    pub fn replace_png(&mut self, png: Vec<u8>) {
+        self.png = Arc::new(png);
+        self.svg_artwork = None;
+    }
 }
 
 mod opt_b64 {

@@ -20,6 +20,10 @@ pub struct PrintDialog {
 
 /// Starts printing the current page.
 pub fn start(app: &mut App) {
+    if let Err(e) = cutcraft_core::regmarks::validate_brother_print(app.doc.page()) {
+        app.status = e.to_string();
+        return;
+    }
     if app.doc.page().shapes.iter().all(|s| !app.doc.page().is_visible(s)) && !app.doc.page().regmarks.enabled {
         app.status = crate::i18n::t("Nothing to print on this page").into();
         return;

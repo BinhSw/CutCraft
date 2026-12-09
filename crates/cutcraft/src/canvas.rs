@@ -973,21 +973,37 @@ fn draw_scene(app: &mut App, painter: &egui::Painter, ctx: &egui::Context, bg: C
     }
 
     // registration marks
-    for m in cutcraft_core::regmarks::print_marks(page) {
-        for pl in geom::flatten(&m, 0.1) {
-            let pts: Vec<Pos2> = pl.pts.iter().map(|p| app.view.to_screen(*p)).collect();
-            painter.add(egui::Shape::convex_polygon(pts, Color32::BLACK, Stroke::NONE));
+    let marks = cutcraft_core::regmarks::print_marks(page);
+    if page.regmarks.brother_enabled() {
+        let (vertices, indices) = crate::render::tessellate(&marks, 0.05);
+        let mut mesh = egui::Mesh { indices, ..Default::default() };
+        for [x, y] in vertices {
+            mesh.colored_vertex(app.view.to_screen(Point::new(x as f64, y as f64)), Color32::BLACK);
+        }
+        painter.add(egui::Shape::mesh(mesh));
+    } else {
+        for m in marks {
+            for pl in geom::flatten(&m, 0.1) {
+                let pts: Vec<Pos2> = pl.pts.iter().map(|p| app.view.to_screen(*p)).collect();
+                painter.add(egui::Shape::convex_polygon(pts, Color32::BLACK, Stroke::NONE));
+            }
         }
     }
     if page.regmarks.enabled {
-        let sa = page.regmarks.safe_area(page.width, page.height);
-        let r = egui::Rect::from_two_pos(app.view.to_screen(sa.origin()), app.view.to_screen(Point::new(sa.x1, sa.y1)));
-        painter.add(egui::Shape::dashed_line(
-            &[r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()],
-            Stroke::new(1.0, Color32::from_rgb(200, 120, 0)),
-            6.0,
-            4.0,
-        ));
+        let areas = if page.regmarks.brother_enabled() {
+            page.regmarks.brother_clear_zones(page.width, page.height).map(|zone| zone.intersect(page.rect())).to_vec()
+        } else {
+            vec![page.regmarks.safe_area(page.width, page.height)]
+        };
+        for area in areas {
+            let r = egui::Rect::from_two_pos(app.view.to_screen(area.origin()), app.view.to_screen(Point::new(area.x1, area.y1)));
+            painter.add(egui::Shape::dashed_line(
+                &[r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()],
+                Stroke::new(1.0, Color32::from_rgb(200, 120, 0)),
+                6.0,
+                4.0,
+            ));
+        }
     }
 }
 
@@ -1520,7 +1536,7 @@ fn image_erase(app: &mut App, pts: &[Point], restore: bool) {
                 if img.original.is_none() {
                     img.original = Some(img.png.clone());
                 }
-                img.png = std::sync::Arc::new(png);
+                img.replace_png(png);
             }
             edited += 1;
         }
@@ -1550,7 +1566,7 @@ fn image_select_erase(app: &mut App, cur: Point) {
                 if img.original.is_none() {
                     img.original = Some(img.png.clone());
                 }
-                img.png = std::sync::Arc::new(png);
+                img.replace_png(png);
             }
             app.status = crate::i18n::tf("Cleared {} pixels - Ctrl+Z to undo, or use Restore to paint parts back", &[&n]);
         }
@@ -1576,7 +1592,7 @@ fn image_crop(app: &mut App, r: Rect) {
             if let Some(s) = app.doc.page_mut().shape_mut(id) {
                 s.transform = s.transform * Affine::translate(kept.origin().to_vec2());
                 if let ShapeKind::Image(img) = &mut s.kind {
-                    img.png = std::sync::Arc::new(png);
+                    img.replace_png(png);
                     (img.px_w, img.px_h) = (w, h);
                     (img.width_mm, img.height_mm) = (kept.width(), kept.height());
                     img.original = original;

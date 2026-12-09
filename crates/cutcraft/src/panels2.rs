@@ -548,7 +548,7 @@ fn place_pixscan(app: &mut App) {
         layer: 0,
         transform: Affine::translate((t[0], t[1])),
         style: Style { fill: None, stroke: None, stroke_width: 0.0, cut: CutStyle::NoCut, no_print: true },
-        kind: ShapeKind::Image(cutcraft_core::doc::ImageData { png: Arc::new(png), px_w: out.width(), px_h: out.height(), width_mm: w, height_mm: h, original: None }),
+        kind: ShapeKind::Image(cutcraft_core::doc::ImageData { png: Arc::new(png), px_w: out.width(), px_h: out.height(), width_mm: w, height_mm: h, original: None, svg_artwork: None }),
         locked: false,
         hidden: false,
         effects: Vec::new(),
@@ -1353,7 +1353,7 @@ pub fn image_panel(app: &mut App, ui: &mut Ui) -> Option<Action> {
                                 if img.original.is_none() {
                                     img.original = Some(img.png.clone());
                                 }
-                                img.png = Arc::new(bytes.into_inner());
+                                img.replace_png(bytes.into_inner());
                                 img.px_w = out.width();
                                 img.px_h = out.height();
                             }
